@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from "react";
-import { storage } from "./storage";
+import { teamApi, deviceStorage, SessionExpiredError } from "./storage";
 
 /* ================== CONFIG ================== */
 const STORAGE_KEY = "cs2hub:data:v1";
@@ -27,42 +27,32 @@ const DEFAULT_DATA = {
 
 /* ================== STORAGE ================== */
 // Dados do time são COMPARTILHADOS (Supabase): todos veem o mesmo conteúdo.
-async function loadData() {
-  try {
-    const res = await storage.get(STORAGE_KEY, true);
-    if (res && res.value) return { ...DEFAULT_DATA, ...JSON.parse(res.value) };
-  } catch (e) {
-    console.error("Falha ao carregar", e);
-  }
-  return DEFAULT_DATA;
+// Só dá para ler e gravar com uma sessão válida, que o servidor cria no login.
+// Se a leitura falhar, o erro sobe: voltar dados vazios faria o auto-save apagar os dados do time.
+async function loadData(token) {
+  const value = await teamApi.get(token, STORAGE_KEY);
+  return value ? { ...DEFAULT_DATA, ...JSON.parse(value) } : DEFAULT_DATA;
 }
-async function saveData(data) {
-  try {
-    await storage.set(STORAGE_KEY, JSON.stringify(data), true);
-    return true;
-  } catch (e) {
-    console.error("Falha ao salvar", e);
-    return false;
-  }
+async function saveData(data, token) {
+  await teamApi.set(token, STORAGE_KEY, JSON.stringify(data));
 }
 
 /* ================== LOGIN ================== */
-const TEAM_PASSWORD = "guts";
-const ADMIN_NICK = "est";
-const ADMIN_PASSWORD = "3301";
-const SESSION_KEY = "cs2hub:session:v1"; // pessoal: cada dispositivo lembra o próprio login
+// As senhas não ficam no app: quem confere é o banco (veja supabase.sql e o README).
+const SESSION_KEY = "cs2hub:session:v2"; // pessoal: cada dispositivo lembra o próprio login
 
-async function loadSession() {
+function loadSession() {
   try {
-    const res = await storage.get(SESSION_KEY, false);
-    if (res && res.value) return JSON.parse(res.value);
-  } catch (e) {}
-  return null;
+    const s = JSON.parse(deviceStorage.get(SESSION_KEY) || "null");
+    return s && s.token ? s : null;
+  } catch (e) {
+    return null;
+  }
 }
-async function saveSession(session) {
+function saveSession(session) {
   try {
-    if (session) await storage.set(SESSION_KEY, JSON.stringify(session), false);
-    else await storage.delete(SESSION_KEY, false);
+    if (session) deviceStorage.set(SESSION_KEY, JSON.stringify(session));
+    else deviceStorage.delete(SESSION_KEY);
   } catch (e) {}
 }
 
@@ -72,15 +62,43 @@ export default function App() {
   const [session, setSession] = useState(undefined); // undefined = carregando, null = deslogado
   const [tab, setTab] = useState("agenda");
   const [saveState, setSaveState] = useState("idle"); // idle | saving | saved | error
+  const [loadError, setLoadError] = useState("");
   const saveTimer = useRef(null);
   const firstLoad = useRef(true);
 
-  useEffect(() => {
-    Promise.all([loadData(), loadSession()]).then(([d, s]) => {
+  const endSession = useCallback(() => {
+    setSession((s) => {
+      if (s?.token) teamApi.logout(s.token).catch(() => {});
+      return null;
+    });
+    saveSession(null);
+    setData(null);
+  }, []);
+
+  const openSession = useCallback(async (s) => {
+    setLoadError("");
+    try {
+      const d = await loadData(s.token);
+      firstLoad.current = true;
       setData(d);
       setSession(s);
-    });
+    } catch (e) {
+      if (e instanceof SessionExpiredError) {
+        saveSession(null);
+        setSession(null);
+      } else {
+        console.error("Falha ao carregar", e);
+        setSession(s);
+        setLoadError("Não consegui carregar os dados do time. Confira a internet e recarregue a página.");
+      }
+    }
   }, []);
+
+  useEffect(() => {
+    const s = loadSession();
+    if (s) openSession(s);
+    else setSession(null);
+  }, [openSession]);
 
   // autosave com debounce
   useEffect(() => {
@@ -92,14 +110,40 @@ export default function App() {
     setSaveState("saving");
     clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(async () => {
-      const ok = await saveData(data);
-      setSaveState(ok ? "saved" : "error");
+      try {
+        await saveData(data, session.token);
+        setSaveState("saved");
+      } catch (e) {
+        if (e instanceof SessionExpiredError) return endSession();
+        console.error("Falha ao salvar", e);
+        setSaveState("error");
+      }
       setTimeout(() => setSaveState("idle"), 2000);
     }, 600);
     return () => clearTimeout(saveTimer.current);
-  }, [data]);
+  }, [data, session, endSession]);
 
   const update = useCallback((fn) => setData((d) => fn(structuredClone(d))), []);
+
+  if (session === null) {
+    return (
+      <Login
+        onLogin={async (s) => {
+          saveSession(s);
+          await openSession(s);
+        }}
+      />
+    );
+  }
+
+  if (loadError) {
+    return (
+      <div className="hub-root hub-loading">
+        <Style />
+        <div className="loading-box">{loadError}</div>
+      </div>
+    );
+  }
 
   if (!data || session === undefined) {
     return (
@@ -112,22 +156,7 @@ export default function App() {
     );
   }
 
-  if (!session) {
-    return (
-      <Login
-        players={data.players}
-        onLogin={(s) => {
-          setSession(s);
-          saveSession(s);
-        }}
-      />
-    );
-  }
-
-  const logout = () => {
-    setSession(null);
-    saveSession(null);
-  };
+  const logout = endSession;
 
   const tabs = [
     { id: "agenda", label: "Agenda" },
@@ -215,32 +244,25 @@ function EmptyTeam({ goTeam }) {
 }
 
 /* ================== LOGIN ================== */
-function Login({ players, onLogin }) {
+function Login({ onLogin }) {
   const [nick, setNick] = useState("");
   const [pass, setPass] = useState("");
   const [error, setError] = useState("");
-  const firstAccess = players.length === 0;
+  const [busy, setBusy] = useState(false);
 
-  const submit = () => {
+  // O servidor confere nick e senha e devolve uma sessão. As senhas não ficam no app.
+  const submit = async () => {
     const n = nick.trim();
     if (!n) return setError("Digite seu nick.");
-
-    // login admin
-    if (n.toLowerCase() === ADMIN_NICK) {
-      if (pass !== ADMIN_PASSWORD) return setError("Senha incorreta.");
-      return onLogin({ nick: ADMIN_NICK, playerId: null, admin: true });
+    if (busy) return;
+    setBusy(true);
+    try {
+      const s = await teamApi.login(n, pass);
+      await onLogin(s);
+    } catch (e) {
+      setError(e.message || "Não consegui entrar. Tente de novo.");
+      setBusy(false);
     }
-
-    // login de player
-    if (pass !== TEAM_PASSWORD) return setError("Senha incorreta.");
-    const player = players.find((p) => p.name.toLowerCase() === n.toLowerCase());
-    if (!player)
-      return setError(
-        firstAccess
-          ? "O elenco ainda não foi cadastrado. Entre com o login admin para cadastrar."
-          : "Nick não encontrado no elenco. Fale com o admin do time."
-      );
-    onLogin({ nick: player.name, playerId: player.id, admin: false });
   };
 
   return (
@@ -276,15 +298,13 @@ function Login({ players, onLogin }) {
             placeholder="Senha do time"
           />
           {error && <p className="login-error">{error}</p>}
-          <button className="btn primary" onClick={submit}>
-            Entrar
+          <button className="btn primary" onClick={submit} disabled={busy}>
+            {busy ? "Entrando…" : "Entrar"}
           </button>
-          {firstAccess && (
-            <p className="hint">
-              Primeiro acesso: entre com o login admin para cadastrar o elenco. Depois, cada
-              player entra com o próprio nick e a senha do time.
-            </p>
-          )}
+          <p className="hint">
+            Primeiro acesso: entre com o login admin para cadastrar o elenco. Depois, cada
+            player entra com o próprio nick e a senha do time.
+          </p>
         </div>
       </div>
     </div>

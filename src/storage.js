@@ -13,42 +13,52 @@ function requireSupabase() {
   return supabase;
 }
 
+/** A sessão venceu ou foi encerrada no servidor (por exemplo, depois de trocar as senhas). */
+export class SessionExpiredError extends Error {
+  constructor() {
+    super("Sua sessão expirou. Entre de novo.");
+    this.name = "SessionExpiredError";
+  }
+}
+
+function check(error) {
+  if (!error) return;
+  if (error.code === "28000" || /sessao_invalida/.test(error.message || "")) throw new SessionExpiredError();
+  throw error;
+}
+
 /**
- * Mesma interface do window.storage dos artifacts do Claude:
- *  - shared = true  → dados do time, salvos no Supabase (todos veem)
- *  - shared = false → dados do dispositivo (sessão de login), salvos no localStorage
+ * Dados do time: ficam no Supabase e só são lidos e gravados com uma sessão válida.
+ * Quem confere as senhas é o banco (função hub_login); o app nunca vê as senhas.
  */
-export const storage = {
-  async get(key, shared = false) {
-    if (!shared) {
-      const v = localStorage.getItem(key);
-      return v === null ? null : { key, value: v, shared };
-    }
-    const sb = requireSupabase();
-    const { data, error } = await sb.from("storage").select("value").eq("key", key).maybeSingle();
+export const teamApi = {
+  async login(nick, senha) {
+    const { data, error } = await requireSupabase().rpc("hub_login", { p_nick: nick, p_senha: senha });
     if (error) throw error;
-    return data ? { key, value: data.value, shared } : null;
+    if (data?.error) throw new Error(data.error);
+    return data; // { token, nick, playerId, admin }
   },
 
-  async set(key, value, shared = false) {
-    if (!shared) {
-      localStorage.setItem(key, value);
-      return { key, value, shared };
-    }
-    const sb = requireSupabase();
-    const { error } = await sb.from("storage").upsert({ key, value });
-    if (error) throw error;
-    return { key, value, shared };
+  async logout(token) {
+    if (!token || !supabase) return;
+    await supabase.rpc("hub_logout", { p_token: token });
   },
 
-  async delete(key, shared = false) {
-    if (!shared) {
-      localStorage.removeItem(key);
-      return { key, deleted: true, shared };
-    }
-    const sb = requireSupabase();
-    const { error } = await sb.from("storage").delete().eq("key", key);
-    if (error) throw error;
-    return { key, deleted: true, shared };
+  async get(token, key) {
+    const { data, error } = await requireSupabase().rpc("hub_ler", { p_token: token, p_key: key });
+    check(error);
+    return data; // texto ou null
   },
+
+  async set(token, key, value) {
+    const { error } = await requireSupabase().rpc("hub_gravar", { p_token: token, p_key: key, p_value: value });
+    check(error);
+  },
+};
+
+/** Dados deste dispositivo (a sessão de login), no localStorage. */
+export const deviceStorage = {
+  get: (key) => localStorage.getItem(key),
+  set: (key, value) => localStorage.setItem(key, value),
+  delete: (key) => localStorage.removeItem(key),
 };
